@@ -186,7 +186,7 @@ def test_open_turn_is_flushed_on_disconnect(patched):
 def test_turns_are_sent_with_sample_timestamps(patched):
     ws = _run([
         {"type": "websocket.receive", "bytes": _frame(hd.CHANNEL_MIC, _silence(1.0) + _pcm(0.6))},
-        # A pause LONGER than streaming.merge_gap_sec (2.0s) closes the first
+        # A pause LONGER than streaming.merge_gap_sec (1.0s) closes the first
         # turn and keeps the second one separate. A shorter pause now merges --
         # see test_short_pause_turns_are_coalesced.
         {"type": "websocket.receive",
@@ -264,34 +264,6 @@ def test_long_next_utterance_merges_across_even_a_long_gap(patched, monkeypatch)
     msgs = [m for m in ws.sent if m.get("type") == "transcript"]
     assert len(msgs) == 1, [m["start"] for m in msgs]
     assert msgs[0]["start"] == pytest.approx(0.5, abs=0.2)
-
-
-def test_asr_short_turns_are_merged_into_larger_segments_by_gap(patched):
-    """ASR still decodes short turns, but persisted segments break on >=2s gaps.
-
-    Two 8s utterances separated by 0.5s exceed max_merge_sec for the pre-ASR
-    coalescer, so the decoder receives two turns. The post-ASR segment merger
-    must join their transcript messages (gap 0.5s < 2s) into one ~16s segment,
-    while a later 3s pause starts a new segment.
-    """
-    audio = np.concatenate([
-        np.zeros(int(SR * 0.5), dtype="<i2"),
-        np.frombuffer(_pcm(8.0), dtype="<i2"),
-        np.zeros(int(SR * 0.5), dtype="<i2"),
-        np.frombuffer(_pcm(8.0), dtype="<i2"),
-        np.zeros(int(SR * 3.2), dtype="<i2"),
-        np.frombuffer(_pcm(3.0), dtype="<i2"),
-        np.zeros(int(SR * 0.8), dtype="<i2"),
-    ])
-    ws = _run([
-        {"type": "websocket.receive",
-         "bytes": _frame(hd.CHANNEL_MIC, audio.tobytes())},
-    ])
-    msgs = [m for m in ws.sent if m.get("type") == "transcript"]
-    assert len(msgs) == 2, [(m["start"], m["end"], m["duration"]) for m in msgs]
-    assert msgs[0]["duration"] > 15.0, msgs[0]
-    assert msgs[0]["text"] == "hello hello", msgs[0]["text"]
-    assert msgs[1]["start"] - msgs[0]["end"] >= 2.0, (msgs[0], msgs[1])
 
 
 def test_coalesced_turn_reaches_the_client_in_chronological_order(patched):

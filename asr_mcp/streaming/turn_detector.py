@@ -52,7 +52,7 @@ _DEFAULTS = {
     "max_turn_sec": 30.0,
     # Turn coalescing (see TurnCoalescer): a closed turn is held briefly and
     # merged with the next one when the pause between them is short.
-    "merge_gap_sec": 2.0,
+    "merge_gap_sec": 1.0,
     "max_merge_sec": 15.0,
 }
 
@@ -220,16 +220,6 @@ class TurnDetector:
     def processed_samples(self) -> int:
         """Audio-clock position of the last frame consumed by the detector."""
         return self._frame_idx * self.frame_samples
-
-    @property
-    def active_turn_start_sample(self) -> Optional[int]:
-        """Start sample of the open/starting utterance, or None when idle."""
-        if self._in_speech:
-            return self._turn_start_frame * self.frame_samples
-        if self._start_run > 0:
-            start_frame = max(0, self._frame_idx - self._start_run)
-            return start_frame * self.frame_samples
-        return None
 
     @property
     def noise_floor(self) -> float:

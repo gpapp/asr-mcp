@@ -32,7 +32,6 @@ Design notes (see AGENTS.md lessons 31 and 34)
 """
 
 import asyncio
-from bisect import bisect_right
 import json
 import logging
 from typing import Optional
@@ -48,7 +47,6 @@ from asr_mcp.streaming.speech_gate import (
     trim_turn_edges,
     turn_has_speech,
 )
-from asr_mcp.streaming.segment_merger import SegmentMerger
 from asr_mcp.streaming.turn_detector import (
     Turn, TurnCoalescer, TurnDetector, config as detector_config,
     samples_as_float32,
@@ -241,12 +239,6 @@ async def handle_ws_stream(websocket: WebSocket, language: str = "auto",
     # NOT go through this -- a second coalescer would re-merge the client's
     # turns and the two would never agree on a boundary.
     coalescer = TurnCoalescer()
-    # The coalescer feeds ASR short (<= max_merge_sec) turns for fluent text.
-    # Persisted segments use a second, decoupled merge rule: no boundary until
-    # the gap between decoded turns reaches merge_gap_sec, regardless of how
-    # many short ASR turns make up the segment.
-    segment_merger = SegmentMerger(float(cfg.get("merge_gap_sec", 2.0)))
-    send_lock = asyncio.Lock()
     loop = asyncio.get_running_loop()
     connected_at = loop.time()
     # The client's declared start_sample is a claim about its own recording.
@@ -277,17 +269,6 @@ async def handle_ws_stream(websocket: WebSocket, language: str = "auto",
     # A coalesced turn declares a span shorter than the audio it was cut from,
     # so its audio_end_sample is the position that matters here.
     stream_end_sample = {"value": 0}
-    # Start samples of every raw detector turn, ordered. A pending merged
-    # transcript segment checks the earliest speech start after its own audio
-    # end so an ASR result lagging behind the microphone cannot make a short
-    # pause look like silence.
-    raw_turn_starts = []
-
-    async def _emit(msg: dict) -> None:
-        try:
-            await websocket.send_json(msg)
-        except Exception:
-            logger.debug("Could not send transcript (socket closing)")
 
     def _note_end(turn: Turn) -> None:
         true_end = getattr(turn, "audio_end_sample", None)
@@ -306,7 +287,7 @@ async def handle_ws_stream(websocket: WebSocket, language: str = "auto",
         if not drop_on_overflow:
             stats["dropped_turns"] += 1
             logger.warning("ASR queue full (%d) — turn dropped", queue_size)
-            loop.create_task(_notify_gap(turn, None))
+            _notify_gap(turn, None)
             return
         # Backpressure policy: drop the OLDEST pending turn.  The newest audio
         # is the most relevant to the live listener, and the receiver keeps
@@ -331,18 +312,17 @@ async def handle_ws_stream(websocket: WebSocket, language: str = "auto",
             queue.put_nowait((turn, channel))
         except asyncio.QueueFull:  # pragma: no cover - race with the worker
             stats["dropped_turns"] += 1
-            loop.create_task(_notify_gap(turn, None))
+            _notify_gap(turn, None)
 
     async def _notify_gap(turn: Turn, channel: int) -> None:
         try:
-            async with send_lock:
-                await _emit({
-                    "type": "dropped",
-                    "start": round(turn.start_sec, 2),
-                    "end": round(turn.end_sec, 2),
-                    "channel": int(channel) if channel is not None else None,
-                    "reason": "queue_overflow",
-                })
+            await websocket.send_json({
+                "type": "dropped",
+                "start": round(turn.start_sec, 2),
+                "end": round(turn.end_sec, 2),
+                "channel": int(channel) if channel is not None else None,
+                "reason": "queue_overflow",
+            })
         except Exception:
             logger.debug("Could not notify client of dropped turn")
 
@@ -469,12 +449,7 @@ async def handle_ws_stream(websocket: WebSocket, language: str = "auto",
         while True:
             item = await queue.get()
             if item is None:
-                try:
-                    async with send_lock:
-                        for out in segment_merger.flush():
-                            await _emit(out)
-                finally:
-                    queue.task_done()
+                queue.task_done()
                 return
             turn, channel = item
             try:
@@ -489,25 +464,9 @@ async def handle_ws_stream(websocket: WebSocket, language: str = "auto",
                 msg = {"type": "error", "message": str(e),
                        "start": round(turn.start_sec, 2)}
             try:
-                true_end = getattr(turn, "audio_end_sample", None)
-                audio_end_sec = (
-                    (true_end if true_end is not None else turn.end_sample)
-                    / proto.SAMPLE_RATE
-                )
-                async with send_lock:
-                    if msg.get("type") == "transcript":
-                        for out in segment_merger.push(
-                                msg, audio_end_sec=audio_end_sec):
-                            await _emit(out)
-                    elif msg.get("type") == "error":
-                        for out in segment_merger.flush():
-                            await _emit(out)
-                        await _emit(msg)
-                    else:
-                        # empty/non-speech notices do not split a held segment:
-                        # they are not transcript text and a sniff at a short
-                        # pause must not create a segment boundary.
-                        await _emit(msg)
+                await websocket.send_json(msg)
+            except Exception:
+                logger.debug("Could not send transcript (socket closing)")
             finally:
                 queue.task_done()
 
@@ -592,7 +551,6 @@ async def handle_ws_stream(websocket: WebSocket, language: str = "auto",
             turns = detector.feed(chunk)
             audio_now = detector.processed_samples / proto.SAMPLE_RATE
             for turn in turns:
-                raw_turn_starts.append(int(turn.start_sample))
                 closed = getattr(turn, "closed_sample", None)
                 turn_now = (closed / proto.SAMPLE_RATE
                             if closed is not None else audio_now)
@@ -605,32 +563,6 @@ async def handle_ws_stream(websocket: WebSocket, language: str = "auto",
             for ready in coalescer.poll(
                     now=audio_now, hold=detector.speech_active):
                 _submit(ready, CHANNEL_MIC)
-            # Release a pending transcript segment when the audio timeline
-            # shows a real >= merge_gap_sec pause after its turn (or when the
-            # next speech starts at/after that gap). A speech start inside the
-            # gap means the next decoded turn will merge, so hold it; this
-            # cannot misfire when ASR lags the microphone because the later
-            # raw turn's start is already recorded above.
-            if segment_merger.has_pending:
-                pending_end = segment_merger.pending_audio_end_sec or 0.0
-                pending_end_sample = int(round(
-                    pending_end * proto.SAMPLE_RATE))
-                idx = bisect_right(raw_turn_starts, pending_end_sample)
-                next_start_sec = (
-                    raw_turn_starts[idx] / proto.SAMPLE_RATE
-                    if idx < len(raw_turn_starts) else None
-                )
-                active = detector.active_turn_start_sample
-                if active is not None and active > pending_end_sample:
-                    active_sec = active / proto.SAMPLE_RATE
-                    if (next_start_sec is None
-                            or active_sec < next_start_sec):
-                        next_start_sec = active_sec
-                async with send_lock:
-                    for ready in segment_merger.poll(
-                            audio_now,
-                            next_speech_start_sec=next_start_sec):
-                        await _emit(ready)
 
     except WebSocketDisconnect:
         logger.info("WebSocket stream disconnected")
@@ -670,15 +602,14 @@ async def handle_ws_stream(websocket: WebSocket, language: str = "auto",
         logger.warning("ASR worker did not stop cleanly")
 
     try:
-        async with send_lock:
-            await websocket.send_json({
-                "type": "stats",
-                **stats,
-                "covered_sec": round(
-                    stream_end_sample["value"] / proto.SAMPLE_RATE, 2
-                ),
-                "timeline": timeline.stats(),
-            })
+        await websocket.send_json({
+            "type": "stats",
+            **stats,
+            "covered_sec": round(
+                stream_end_sample["value"] / proto.SAMPLE_RATE, 2
+            ),
+            "timeline": timeline.stats(),
+        })
     except Exception:
         pass
 

@@ -154,16 +154,16 @@ def test_client_coalescer_declares_the_same_span(live):
     assert c_turn.end_sample - c_turn.start_sample == len(c_turn.pcm) // 2
 
 
-def test_default_merge_gap_is_two_seconds(clock):
-    """The shipped coalescer doubles the original 1.0s merge window."""
+def test_default_merge_gap_is_one_second(clock):
+    """One second of separation is enough now the audio-clock hold is fixed."""
     c = TurnCoalescer(clock=clock)
-    assert c.cfg["merge_gap_sec"] == pytest.approx(2.0)
+    assert c.cfg["merge_gap_sec"] == pytest.approx(1.0)
 
 
-def test_two_second_pause_merges_under_default_config(clock):
+def test_one_second_pause_merges_under_default_config(clock):
     c = TurnCoalescer(clock=clock)
     c.submit(_t(0, 2.0))
-    assert c.submit(_t(4.0, 1.0)) == []          # gap == 2.0s exactly
+    assert c.submit(_t(3.0, 1.0)) == []          # gap == 1.0s exactly
     assert c._merged == 1
 
 
@@ -215,9 +215,9 @@ def test_poll_releases_after_the_merge_window(clock):
 
 
 def test_poll_holds_the_pending_turn_while_next_speech_is_open(clock):
-    c = TurnCoalescer(_cfg(merge_gap_sec=2.0), clock=clock)
+    c = TurnCoalescer(_cfg(merge_gap_sec=1.0), clock=clock)
     c.submit(_t(0, 2.0))
-    clock.advance(2.1)
+    clock.advance(1.1)
     assert c.poll(hold=True) == [], (
         "while the next utterance is still open the pending turn must wait, "
         "or a short 0.4s gap followed by a long sentence splits into two")
@@ -226,7 +226,7 @@ def test_poll_holds_the_pending_turn_while_next_speech_is_open(clock):
 
 
 def test_poll_hold_still_releases_when_merge_would_exceed_max_span(clock):
-    c = TurnCoalescer(_cfg(merge_gap_sec=2.0, max_merge_sec=5.0), clock=clock)
+    c = TurnCoalescer(_cfg(merge_gap_sec=1.0, max_merge_sec=5.0), clock=clock)
     c.submit(_t(0, 1.0))
     out = c.poll(now=6.0, hold=True)
     assert len(out) == 1, "a held turn cannot grow past max_merge_sec"
