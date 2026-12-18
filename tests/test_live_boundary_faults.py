@@ -443,13 +443,15 @@ def test_start_sample_regression_is_flagged_counted_and_reported(patched):
     ws = _run_ws([
         {"type": "websocket.receive", "bytes": proto.pack_turn(0, 0, _pcm(0.4))},
         {"type": "websocket.receive", "bytes": proto.pack_turn(0, 800, _pcm(0.4))},
-        {"type": "websocket.receive", "bytes": proto.pack_turn(0, 40000, _pcm(0.4))},
+        {"type": "websocket.receive", "bytes": proto.pack_turn(0, 48000, _pcm(0.4))},
         {"type": "websocket.receive", "bytes": proto.pack_control(proto.MSG_FLUSH)},
     ])
 
-    # The session survives: all three frames were still transcribed.
+    # The session survives: all three frames were still transcribed. Frames 1
+    # and 2 are adjacent (0s gap) so the post-ASR segment merger joins them;
+    # frame 3 starts after a real 2.2s pause and starts a new segment.
     texts = [m for m in ws.sent if m.get("type") == "transcript"]
-    assert len(texts) == 3, [m.get("type") for m in ws.sent]
+    assert len(texts) == 2, [m.get("type") for m in ws.sent]
 
     drift = [m for m in ws.sent
              if m.get("type") == "dropped" and m.get("reason") == "timeline_drift"]
@@ -465,8 +467,9 @@ def test_start_sample_regression_is_flagged_counted_and_reported(patched):
     # ...and the boundary it emitted does not go backwards.
     starts = [m["start"] for m in texts]
     assert starts == sorted(starts), starts
-    # Frame 1 declared 0.0s for 0.4s of audio, so frame 2 is clamped to 0.4s.
-    assert texts[1]["start"] == pytest.approx(0.4, abs=0.01), (
+    # Frame 1 declared 0.0s for 0.4s of audio, so frame 2 is clamped to 0.4s
+    # and ends at 0.8s (the merged first segment's end proves the clamp).
+    assert texts[0]["end"] == pytest.approx(0.8, abs=0.01), (
         "the regressed frame was not clamped to the previous turn's end"
     )
 

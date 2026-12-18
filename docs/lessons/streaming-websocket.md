@@ -76,6 +76,17 @@ was visible as `UNKNOWN: Thank you` in the transcript.
   `poll(..., hold=detector.speech_active)` keeps the pending turn until the
   next turn closes so the real sample gap can be compared; only a merged span
   beyond `max_merge_sec` releases it early.
+- **ASR turn size and persisted segment size are decoupled.** The pre-ASR
+  `TurnCoalescer` still feeds Whisper short turns (capped by `max_merge_sec`)
+  for fluent decoding, but a cap split during continuous speech is not a real
+  pause. `SegmentMerger` (`asr_mcp/streaming/segment_merger.py`) holds the
+  decoder's transcript message and merges the next one whenever the gap is
+  under `merge_gap_sec` (2s), with no length cap; only a real >=2s gap (or
+  flush on pause/stop) starts a new persisted/displayed segment. The hold is
+  flushed on the audio clock once a real pause is visible: the earliest raw
+  speech start after the pending turn's audio end (closed or currently open)
+  decides whether the gap is a boundary or a merge, while a later ASR result
+  lagging the microphone cannot make a short pause look like silence.
 - **The coalescer needs a deadline (`poll()`), not just a next-turn trigger.**
   Releasing only on the *next* turn means a session that ends after one sentence
   sends nothing until shutdown. `poll()` is called every main-loop iteration
