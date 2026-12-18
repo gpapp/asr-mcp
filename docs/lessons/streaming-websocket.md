@@ -67,6 +67,15 @@ was visible as `UNKNOWN: Thank you` in the transcript.
   closed turn for `streaming.merge_gap_sec` (2.0 s) and merging the next one
   into it costs the same latency only for pauses shorter than that, and leaves
   real conversational pauses submitting immediately.
+- **The merge deadline runs on the audio clock and holds while the next
+  utterance is open.** The timer originally ran on wall time and released the
+  pending turn two seconds after it closed — even if the next sentence had
+  already started within the gap and was still being recorded. A 0.6s pause
+  followed by a 3s sentence therefore still became two segments. The handler
+  passes the detector's audio-clock time to both `submit()` and `poll()`, and
+  `poll(..., hold=detector.speech_active)` keeps the pending turn until the
+  next turn closes so the real sample gap can be compared; only a merged span
+  beyond `max_merge_sec` releases it early.
 - **The coalescer needs a deadline (`poll()`), not just a next-turn trigger.**
   Releasing only on the *next* turn means a session that ends after one sentence
   sends nothing until shutdown. `poll()` is called every main-loop iteration

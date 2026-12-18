@@ -214,6 +214,24 @@ def test_poll_releases_after_the_merge_window(clock):
     assert c.poll() == []                        # released once only
 
 
+def test_poll_holds_the_pending_turn_while_next_speech_is_open(clock):
+    c = TurnCoalescer(_cfg(merge_gap_sec=2.0), clock=clock)
+    c.submit(_t(0, 2.0))
+    clock.advance(2.1)
+    assert c.poll(hold=True) == [], (
+        "while the next utterance is still open the pending turn must wait, "
+        "or a short 0.4s gap followed by a long sentence splits into two")
+    assert c.submit(_t(2.4, 5.0)) == []
+    assert c._merged == 1
+
+
+def test_poll_hold_still_releases_when_merge_would_exceed_max_span(clock):
+    c = TurnCoalescer(_cfg(merge_gap_sec=2.0, max_merge_sec=5.0), clock=clock)
+    c.submit(_t(0, 1.0))
+    out = c.poll(now=6.0, hold=True)
+    assert len(out) == 1, "a held turn cannot grow past max_merge_sec"
+
+
 def test_poll_uses_the_deadline_not_the_pause(clock):
     """A single sentence in a long silence must still go out on time."""
     c = TurnCoalescer(_cfg(), clock=clock)

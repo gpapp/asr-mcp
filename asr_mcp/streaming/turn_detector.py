@@ -109,6 +109,10 @@ class Turn:
     #: true position so ``covered_sec`` still reports how much of the recording
     #: the server actually saw.
     audio_end_sample: Optional[int] = None
+    #: Sample position where the detector actually closed this turn (after the
+    #: hangover silence).  The merged/trimmed ``end_sample`` is earlier, so the
+    #: coalescer needs this to put its merge deadline on the audio timeline.
+    closed_sample: Optional[int] = None
 
     @property
     def duration_sec(self) -> float:
@@ -206,6 +210,16 @@ class TurnDetector:
     @property
     def in_speech(self) -> bool:
         return self._in_speech
+
+    @property
+    def speech_active(self) -> bool:
+        """True while an utterance is open or its start is being confirmed."""
+        return self._in_speech or self._start_run > 0
+
+    @property
+    def processed_samples(self) -> int:
+        """Audio-clock position of the last frame consumed by the detector."""
+        return self._frame_idx * self.frame_samples
 
     @property
     def noise_floor(self) -> float:
@@ -373,6 +387,7 @@ class TurnDetector:
             reason=reason,
             peak_rms=self._turn_peak,
             mean_rms=(self._turn_rms_sum / self._turn_rms_n) if self._turn_rms_n else 0.0,
+            closed_sample=self._frame_idx * self.frame_samples,
         )
         self._turns_emitted += 1
         return turn if emit else None
@@ -599,18 +614,31 @@ class TurnCoalescer:
         self._defer(now)
         return [pending]
 
-    def poll(self, now=None) -> List[Turn]:
+    def poll(self, now=None, hold: bool = False) -> List[Turn]:
         """Release the held turn once the merge window has elapsed.
 
         Without this a turn is only ever released by the *next* turn or by
         end-of-stream, so a session that ends after one sentence would send
         nothing until shutdown. The deadline is what makes the extra latency
         bounded by ``merge_gap_sec`` rather than by the pause length.
+
+        ``hold=True`` means the detector is currently inside the NEXT
+        utterance (or confirming its onset).  The deadline can expire while
+        that utterance is still being recorded, but releasing the pending turn
+        then would compare it against nothing and split a short pause before a
+        long sentence into two segments.  Hold it until the next turn closes so
+        ``submit`` can apply the real audio-gap rule; only give up when the
+        merged span would exceed ``max_merge_sec``.
         """
         if self._pending is None or self._due is None:
             return []
-        if (now if now is not None else self._clock()) < self._due:
+        t = now if now is not None else self._clock()
+        if t < self._due:
             return []
+        if hold:
+            start_sec = int(self._pending.start_sample) / self.sample_rate
+            if t - start_sec <= float(self.cfg["max_merge_sec"]):
+                return []
         pending, self._pending, self._due = self._pending, None, None
         self._audio_end = None
         self._released += 1

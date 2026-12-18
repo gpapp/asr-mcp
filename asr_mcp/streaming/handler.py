@@ -548,10 +548,20 @@ async def handle_ws_stream(websocket: WebSocket, language: str = "auto",
                 continue
 
             stats["mic_packets"] += 1
-            for turn in detector.feed(chunk):
-                for ready in coalescer.submit(turn):
+            turns = detector.feed(chunk)
+            audio_now = detector.processed_samples / proto.SAMPLE_RATE
+            for turn in turns:
+                closed = getattr(turn, "closed_sample", None)
+                turn_now = (closed / proto.SAMPLE_RATE
+                            if closed is not None else audio_now)
+                for ready in coalescer.submit(turn, now=turn_now):
                     _submit(ready, CHANNEL_MIC)
-            for ready in coalescer.poll():
+            # Poll on the audio timeline, not wall-clock time, and keep the
+            # pending turn alive while the next utterance is open.  Otherwise
+            # a 2s merge window releases the previous turn 2s into a longer
+            # next sentence, splitting a pause much shorter than 2s.
+            for ready in coalescer.poll(
+                    now=audio_now, hold=detector.speech_active):
                 _submit(ready, CHANNEL_MIC)
 
     except WebSocketDisconnect:

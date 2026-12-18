@@ -219,6 +219,53 @@ def test_short_pause_turns_are_coalesced(patched):
     assert msgs[0]["start"] == pytest.approx(0.9, abs=0.2)
 
 
+def test_long_next_utterance_merges_across_even_a_long_gap(patched, monkeypatch):
+    """A 0.6s gap followed by a 3s utterance is one segment, not two.
+
+    The coalescer used to poll on wall-clock time and release the pending turn
+    two seconds into the NEXT utterance, before that utterance closed and
+    could be compared by its audio gap -- so any pause shorter than
+    merge_gap_sec still became a separate segment whenever the following
+    sentence was longer than the window.
+    """
+    import struct as _struct
+    import time as _time
+    from asr_mcp.streaming import turn_detector as td
+
+    audio = np.concatenate([
+        np.zeros(int(SR * 0.5), dtype="<i2"),
+        np.frombuffer(_pcm(1.0), dtype="<i2"),
+        np.zeros(int(SR * 0.6), dtype="<i2"),
+        np.frombuffer(_pcm(3.0), dtype="<i2"),
+        np.zeros(int(SR * 0.64), dtype="<i2"),
+    ])
+    chunk = int(SR * 0.64) * 2
+    payloads = [audio[i:i + chunk].tobytes() for i in range(0, len(audio), chunk)]
+    now = {"value": 0.0}
+    monkeypatch.setattr(td.time, "monotonic", lambda: now["value"])
+
+    class TimedWS(FakeWebSocket):
+        def __init__(self, parts):
+            super().__init__([])
+            self.parts = list(parts)
+            self.seq = 0
+
+        async def receive(self):
+            if not self.parts:
+                return {"type": "websocket.disconnect"}
+            payload = self.parts.pop(0)
+            now["value"] += (len(payload) / 2) / SR
+            frame = _struct.pack("<II", hd.CHANNEL_MIC, self.seq) + payload
+            self.seq += 1
+            return {"type": "websocket.receive", "bytes": frame}
+
+    ws = TimedWS(payloads)
+    asyncio.run(hd.handle_ws_stream(ws))
+    msgs = [m for m in ws.sent if m.get("type") == "transcript"]
+    assert len(msgs) == 1, [m["start"] for m in msgs]
+    assert msgs[0]["start"] == pytest.approx(0.5, abs=0.2)
+
+
 def test_coalesced_turn_reaches_the_client_in_chronological_order(patched):
     """The held turn must be released BEFORE the one that displaced it.
 
