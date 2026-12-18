@@ -86,6 +86,15 @@ was visible as `UNKNOWN: Thank you` in the transcript.
   minimum-duration filter, which discards exactly the 0.3–1 s replies that matter
   live. The gate scores every 512-sample frame and reports `(mean_prob,
   speech_ratio)` so either can gate.
+- **Feed Silero's `stateN` back every frame.** The shipped Silero v5 ONNX model
+  has inputs `input`/`state`/`sr` and **two** outputs (`output`, `stateN`). Both
+  drivers (`streaming/speech_gate.py::frame_speech_probs` and
+  `speaker/vad.py::run_vad_onnx`) gated the state update on `len(outputs) >= 3`,
+  so the real model scored every 32 ms frame with a zero state. On the ZOFC
+  Hungarian podcast that dropped mean speech probability 0.67 → 0.40; with the
+  browser worklet's input levelling the live gate then rejected 334/773
+  real-speech turns (1196 s) instead of 50/773 (106 s). `tests/test_silero_state.py`
+  models the real two-output shape and pins the state hand-off for both drivers.
 - **Resolve `state.vad_session` at call time, never pin it** — the idle-TTL
   monitor unloads models between turns (lesson 26).
 - **Whisper's `no_speech_prob` does not work — do not build a gate on it.** It

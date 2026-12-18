@@ -300,8 +300,12 @@ def run_vad_onnx(
             feed["sr"] = sr_np
         outputs = vad_session.run(None, feed)
         prob = outputs[0]
-        if len(outputs) >= 3:
+        # Silero v5 has two outputs (``output``, ``stateN``); always carry the
+        # returned state into the next frame. Only a 3-output legacy session
+        # has separate h/c tensors.
+        if len(outputs) >= 2:
             h = outputs[1]
+        if len(outputs) >= 3:
             c = outputs[2]
         speech_probs.append({
             "start_idx": i,

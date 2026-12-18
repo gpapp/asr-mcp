@@ -108,22 +108,29 @@ def frame_speech_probs(audio, vad_session, sample_rate: int = 16000,
 
     input_names = [inp.name for inp in vad_session.get_inputs()]
     input_name = input_names[0]
-    h = np.zeros((2, 1, 128), dtype=np.float32)
-    c = np.zeros((2, 1, 128), dtype=np.float32)
+    state = np.zeros((2, 1, 128), dtype=np.float32)
     sr_np = np.array([sample_rate], dtype=np.int64)
 
     probs = []
     for i in range(0, samples.size - frame_size + 1, frame_size):
         feed = {input_name: samples[i:i + frame_size][np.newaxis]}
         if "state" in input_names:
-            feed["state"] = h
+            feed["state"] = state
         if "sr" in input_names:
             feed["sr"] = sr_np
         outputs = vad_session.run(None, feed)
         prob = outputs[0]
-        probs.append(float(prob[0][0]) if np.ndim(prob) else float(prob))
-        if len(outputs) >= 3:
-            h, c = outputs[1], outputs[2]
+        probs.append(float(np.asarray(prob).reshape(-1)[0]))
+        # Silero v5 (the shipped model) returns TWO outputs: ``output`` and
+        # ``stateN``. The recurrent state must be fed back into the next frame
+        # (``state`` input) -- leaving it at zeros lets the model score each
+        # 32 ms frame without context and drops real speech below the live
+        # gate (measured on the Hungarian podcast: mean prob 0.40 stateless vs
+        # 0.67 stateful; with the live worklet's levelling, 43% of real-speech
+        # turns were rejected vs 6%). Older fakes/3-output sessions still feed
+        # outputs[1] as the state; a one-output model simply has no state.
+        if "state" in input_names and len(outputs) >= 2:
+            state = outputs[1]
     return probs
 
 

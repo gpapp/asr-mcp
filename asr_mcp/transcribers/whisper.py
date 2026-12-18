@@ -351,9 +351,17 @@ class WhisperBackend(ASRBackend):
             condition_on_previous_text=condition_prev,
         )
         ctx = (context or "").strip()
-        # Carry-over context wins when present; otherwise anchor the style so the
-        # first segment is decoded punctuated/capitalized (see STYLE_ANCHOR).
-        kwargs["initial_prompt"] = ctx or STYLE_ANCHOR
+        # Carry-over context always wins. The English STYLE_ANCHOR is only safe
+        # when the decode is explicitly English: on other forced languages it
+        # makes Whisper translate/echo the English prompt (a Hungarian live
+        # session emitted "It was a long time ago" and literal echoes of the
+        # anchor), and for ``auto`` the prompt is applied before detection so it
+        # biases the language choice itself. Leave ``initial_prompt`` unset for
+        # auto and non-English decodes.
+        if ctx:
+            kwargs["initial_prompt"] = ctx
+        elif lang == "en":
+            kwargs["initial_prompt"] = STYLE_ANCHOR
 
         seg_iter, info = self.model.transcribe(arr, **kwargs)
 
