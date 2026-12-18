@@ -52,7 +52,7 @@ _DEFAULTS = {
     "max_turn_sec": 30.0,
     # Turn coalescing (see TurnCoalescer): a closed turn is held briefly and
     # merged with the next one when the pause between them is short.
-    "merge_gap_sec": 1.0,
+    "merge_gap_sec": 2.0,
     "max_merge_sec": 15.0,
 }
 

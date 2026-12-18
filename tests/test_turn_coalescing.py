@@ -154,6 +154,19 @@ def test_client_coalescer_declares_the_same_span(live):
     assert c_turn.end_sample - c_turn.start_sample == len(c_turn.pcm) // 2
 
 
+def test_default_merge_gap_is_two_seconds(clock):
+    """The shipped coalescer doubles the original 1.0s merge window."""
+    c = TurnCoalescer(clock=clock)
+    assert c.cfg["merge_gap_sec"] == pytest.approx(2.0)
+
+
+def test_two_second_pause_merges_under_default_config(clock):
+    c = TurnCoalescer(clock=clock)
+    c.submit(_t(0, 2.0))
+    assert c.submit(_t(4.0, 1.0)) == []          # gap == 2.0s exactly
+    assert c._merged == 1
+
+
 def test_long_pause_releases_the_previous_turn(clock):
     c = TurnCoalescer(_cfg(), clock=clock)
     c.submit(_t(0, 2.0))

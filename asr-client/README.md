@@ -201,7 +201,7 @@ a syllable — a sniff, a keyboard click or a chair creak is a perfectly good
 turn as far as it knows. Two filters keep that out of the transcript:
 
 1. **Turn coalescing.** A closed turn is held for up to
-   `streaming.merge_gap_sec` (1 s on the server) and merged with the next one on
+   `streaming.merge_gap_sec` (2 s on the server) and merged with the next one on
    the same channel, so a 300–800 ms pause in the middle of a sentence no longer
    splits it into two. Real conversational pauses are longer and still submit
    immediately; the added latency is bounded by the merge window. The client

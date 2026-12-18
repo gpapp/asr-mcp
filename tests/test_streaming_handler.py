@@ -186,11 +186,11 @@ def test_open_turn_is_flushed_on_disconnect(patched):
 def test_turns_are_sent_with_sample_timestamps(patched):
     ws = _run([
         {"type": "websocket.receive", "bytes": _frame(hd.CHANNEL_MIC, _silence(1.0) + _pcm(0.6))},
-        # A pause LONGER than streaming.merge_gap_sec (1.0s) closes the first
+        # A pause LONGER than streaming.merge_gap_sec (2.0s) closes the first
         # turn and keeps the second one separate. A shorter pause now merges --
         # see test_short_pause_turns_are_coalesced.
         {"type": "websocket.receive",
-         "bytes": _frame(hd.CHANNEL_MIC, _silence(2.0) + _pcm(0.6), 1)},
+         "bytes": _frame(hd.CHANNEL_MIC, _silence(3.0) + _pcm(0.6), 1)},
     ])
     msgs = [m for m in ws.sent if m.get("type") == "transcript"]
     assert len(msgs) == 2
@@ -228,7 +228,7 @@ def test_coalesced_turn_reaches_the_client_in_chronological_order(patched):
     """
     ws = _run([
         {"type": "websocket.receive", "bytes": _frame(hd.CHANNEL_MIC, _silence(1.0) + _pcm(0.6))},
-        {"type": "websocket.receive", "bytes": _frame(hd.CHANNEL_MIC, _silence(2.0) + _pcm(0.6), 1)},
+        {"type": "websocket.receive", "bytes": _frame(hd.CHANNEL_MIC, _silence(3.0) + _pcm(0.6), 1)},
     ])
     starts = [m["start"] for m in ws.sent if m.get("type") == "transcript"]
     assert starts == sorted(starts), starts

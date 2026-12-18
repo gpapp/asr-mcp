@@ -64,7 +64,7 @@ was visible as `UNKNOWN: Thank you` in the transcript.
 - **Coalesce, don't just lengthen the hangover.** Natural speech has 300–800 ms
   pauses mid-sentence and `hangover_ms` is 320 ms, so *every* one of them cut a
   turn. Raising the hangover trades latency for the same result; holding a
-  closed turn for `streaming.merge_gap_sec` (1.0 s) and merging the next one
+  closed turn for `streaming.merge_gap_sec` (2.0 s) and merging the next one
   into it costs the same latency only for pauses shorter than that, and leaves
   real conversational pauses submitting immediately.
 - **The coalescer needs a deadline (`poll()`), not just a next-turn trigger.**
