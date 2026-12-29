@@ -1,0 +1,26 @@
+import asyncio
+import asr_mcp.core.model_state as ms
+
+
+def test_run_model_lane_serializes_and_sets_owner():
+    ms.executor = __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=2)
+    ms.state.model_lock = asyncio.Lock()
+    ms.state.model_lane_owner = None
+    events = []
+
+    def work(name):
+        events.append(("start", name, ms.state.model_lane_owner))
+        import time; time.sleep(0.05)
+        events.append(("end", name, ms.state.model_lane_owner))
+
+    async def main():
+        await asyncio.gather(
+            ms.run_model_lane("a", work, "a"),
+            ms.run_model_lane("b", work, "b"),
+        )
+
+    asyncio.run(main())
+    assert events[0][2] in ("a", "b")
+    assert not (events[0][0] == "start" and events[1][0] == "start" and events[0][1] != events[1][1])
+    assert ms.state.model_lane_owner is None
+    ms.executor.shutdown(wait=False)

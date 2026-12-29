@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import logging
 import threading
@@ -115,6 +116,8 @@ class ModelState:
         self.embedding_cache = LRUCache()
         self._last_used: float = 0.0
         self._lock = threading.Lock()
+        self.model_lock: asyncio.Lock | None = None
+        self.model_lane_owner: str | None = None
 
     @property
     def is_ready(self) -> bool:
@@ -303,6 +306,26 @@ class ModelState:
 
 state = ModelState()
 executor: Optional[ThreadPoolExecutor] = None
+
+
+def get_executor() -> ThreadPoolExecutor | None:
+    return executor
+
+
+async def run_in_executor(fn, *args):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(get_executor(), lambda: fn(*args))
+
+
+async def run_model_lane(owner: str, fn, *args):
+    if state.model_lock is None:
+        state.model_lock = asyncio.Lock()
+    async with state.model_lock:
+        state.model_lane_owner = owner
+        try:
+            return await run_in_executor(fn, *args)
+        finally:
+            state.model_lane_owner = None
 
 
 def run_embedding(input_feed: dict) -> list[np.ndarray]:
