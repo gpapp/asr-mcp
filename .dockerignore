@@ -2,6 +2,9 @@
 .venv
 __pycache__
 *.pyc
+.pytest_cache
+.opencode
+docs/
 data/
 models/
 voices/
@@ -9,3 +12,5 @@ logs/
 .env
 .env.example
 asr-client/
+htpasswd
+*.md

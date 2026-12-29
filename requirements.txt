@@ -16,7 +16,7 @@ aiohttp
 
 # ML/Audio
 numpy
-# torch + torchaudio are installed from CUDA index in Dockerfile
+# torch + torchaudio come from the pytorch/pytorch base image
 soundfile
 librosa
 scikit-learn
@@ -36,9 +36,12 @@ faster-whisper>=1.1.0
 # ONNX Runtime (GPU — CUDA 12). faster-whisper depends on the CPU onnxruntime
 # wheel; both wheels write the same site-packages/onnxruntime/ files, and pip may
 # install the CPU wheel last (silently killing the CUDA execution provider).
-# The Dockerfile re-installs onnxruntime-gpu explicitly after this file — for
-# local installs run: pip install --force-reinstall --no-deps onnxruntime-gpu
-onnxruntime-gpu>=1.22.0
+# The Dockerfile removes any CPU onnxruntime distribution and installs
+# onnxruntime-gpu explicitly after this file — for local installs run:
+#   pip uninstall -y onnxruntime onnxruntime-gpu && pip install --no-deps onnxruntime-gpu==1.23.2
+# Pinned: onnxruntime-gpu 1.24+/1.32+ requires CUDA 13 (libcublasLt.so.13);
+# the pytorch CUDA 12.6 base provides CUDA 12.
+onnxruntime-gpu==1.23.2
 
 # Tokenizer & model download
 tokenizers

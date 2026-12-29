@@ -29,6 +29,9 @@ The server listens on `0.0.0.0:8080` inside the container, published as
 loaded until the first transcription request, so a fresh boot is fast and the
 logs stay quiet until someone actually uses it.
 
+Build/image details (PyTorch base image, layer cache order, ONNX Runtime GPU
+packaging) are in [docs/build.md](docs/build.md).
+
 ### Local dev (CUDA GPU required)
 
 ```powershell

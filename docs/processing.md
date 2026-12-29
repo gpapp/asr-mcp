@@ -174,6 +174,19 @@ the turns and groups consecutive same-speaker items into `TranscribeResult` runs
 language is forced, so the log line prints `requested=<x> lang=<detected>` to
 distinguish forced from detected.
 
+The Whisper `STYLE_ANCHOR` initial prompt is **English-only**: it is applied
+when the explicit language is `en` and caller `context` is empty. Non-English
+forced decodes and `auto` get no default prompt (caller `context` still wins
+everywhere). The anchor is a punctuated English meeting prompt; applying it to
+a forced `hu` live decode made Whisper echo/translate English fragments (and for
+`auto` the prompt is set before language detection, biasing detection itself).
+
+A 2026-12-13 spike evaluated Cohere Transcribe 2.0 (Nano/full BF16 and Q8_0 GGUF)
+against Whisper on a GTX 1650: competitive-to-tied English quality and faster, but
+no Hungarian support (explicit rejection, hallucination on auto-detect) and no
+drop-in ONNX path. It is not integrated; measurements and caveats are in
+[cohere2-whisper-evaluation.md](cohere2-whisper-evaluation.md).
+
 ## Voiceprint learning
 
 Learning runs **after** turn preparation and is passed the **turns**, not the raw
@@ -226,7 +239,11 @@ A live boundary is the client's **claim** and the server's **decision**
 (lesson 42):
 
 - Silero (`speech_gate.py`, fail-open) trims each turn's leading and trailing
-  frames.
+  frames. The shipped ONNX model has **two** outputs (`output`, `stateN`); the
+  driver feeds `stateN` back as the next frame's `state`. Scoring statelessly
+  (a stale `len(outputs) >= 3` check) halved speech probability and, over the
+  levelled browser-live audio, rejected 334/773 real-speech turns instead of
+  50/773.
 - A `TimelineGuard` rejects a `start_sample` that goes backwards or runs
   implausibly far ahead, and reports the drift instead of silently shifting every
   later boundary on that channel.
