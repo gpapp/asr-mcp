@@ -146,10 +146,7 @@ async def mcp_call(
         result = await run_model_lane("transcribe", _do_transcribe)
         return {"content": [{"type": "text", "text": json.dumps(result, indent=2)}]}
 
-    if tool_name in {"identify_speaker", "register_voiceprint"}:
-        await run_model_lane("diarize", state.ensure_diarize_ready)
-
-    elif tool_name == "identify_speaker":
+    if tool_name == "identify_speaker":
         from asr_mcp.speaker.embedding import extract_embedding
         from asr_mcp.voiceprint.utils import load_audio_segment
         from asr_mcp.db.manager import DatabaseManager
@@ -158,28 +155,36 @@ async def mcp_call(
         wav_path = arguments.get("wav_path")
         start = arguments.get("start_sec", 0.0)
         end = arguments.get("end_sec")
-        waveform, _ = load_audio_segment(wav_path, start, end or 99999)
-        embedding = extract_embedding(waveform, 16000, state.embedding_session)
 
-        db = DatabaseManager(settings.db_path)
-        service = SpeakerService(settings.data_dir, db)
-        results = service.identify_speaker(
-            embedding, top_k=arguments.get("top_k", 5), user_id=user)
+        def _do_identify():
+            state.ensure_diarize_ready()
+            waveform, _ = load_audio_segment(wav_path, start, end or 99999)
+            embedding = extract_embedding(waveform, 16000, state.embedding_session)
+            db = DatabaseManager(settings.db_path)
+            service = SpeakerService(settings.data_dir, db)
+            return service.identify_speaker(
+                embedding, top_k=arguments.get("top_k", 5), user_id=user)
+
+        results = await run_model_lane("identify_speaker", _do_identify)
         return {"content": [{"type": "text", "text": json.dumps(results, indent=2)}]}
 
-    elif tool_name == "register_voiceprint":
+    if tool_name == "register_voiceprint":
         from asr_mcp.voiceprint.service import VoiceprintService
         from asr_mcp.db.manager import DatabaseManager
 
-        db = DatabaseManager(settings.db_path)
-        service = VoiceprintService(settings.data_dir, db, state.embedding_session)
-        result = service.register_from_audio(
-            name=arguments["name"],
-            wav_path=arguments["wav_path"],
-            start_sec=arguments["start_sec"],
-            end_sec=arguments["end_sec"],
-            user_id=user,
-        )
+        def _do_register():
+            state.ensure_diarize_ready()
+            db = DatabaseManager(settings.db_path)
+            service = VoiceprintService(settings.data_dir, db, state.embedding_session)
+            return service.register_from_audio(
+                name=arguments["name"],
+                wav_path=arguments["wav_path"],
+                start_sec=arguments["start_sec"],
+                end_sec=arguments["end_sec"],
+                user_id=user,
+            )
+
+        result = await run_model_lane("register_voiceprint", _do_register)
         return {"content": [{"type": "text", "text": json.dumps(result, indent=2)}]}
 
     elif tool_name == "list_speakers":
