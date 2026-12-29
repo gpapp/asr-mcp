@@ -49,8 +49,9 @@ async def lifespan(app: FastAPI):
     app.state.voiceprint_service = VoiceprintService(settings.data_dir, db_manager)
     app.state.voiceprint_service.set_voices_dir(settings.voices_dir)
 
-    # Initialize thread pool
-    ms.executor = ThreadPoolExecutor(max_workers=2)
+    # Initialize thread pools (general DB/file work vs serialized model/GPU lane)
+    ms.executor = ThreadPoolExecutor(max_workers=4)
+    ms.model_executor = ThreadPoolExecutor(max_workers=1)
 
     # Load htpasswd users
     from asr_mcp.api.auth import parse_htpasswd
@@ -147,6 +148,8 @@ async def lifespan(app: FastAPI):
     db_manager.close()
     if ms.executor:
         ms.executor.shutdown(wait=False)
+    if ms.model_executor:
+        ms.model_executor.shutdown(wait=False)
     logger.info("Shutdown complete")
 
 

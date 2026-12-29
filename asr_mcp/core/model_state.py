@@ -306,10 +306,15 @@ class ModelState:
 
 state = ModelState()
 executor: Optional[ThreadPoolExecutor] = None
+model_executor: Optional[ThreadPoolExecutor] = None
 
 
 def get_executor() -> ThreadPoolExecutor | None:
     return executor
+
+
+def get_model_executor() -> ThreadPoolExecutor | None:
+    return model_executor or executor
 
 
 async def run_in_executor(fn, *args):
@@ -323,7 +328,8 @@ async def run_model_lane(owner: str, fn, *args):
     async with state.model_lock:
         state.model_lane_owner = owner
         try:
-            return await run_in_executor(fn, *args)
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(get_model_executor(), lambda: fn(*args))
         finally:
             state.model_lane_owner = None
 
