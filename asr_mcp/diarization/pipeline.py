@@ -309,7 +309,12 @@ class Diarizer:
         known_speakers: Optional[dict] = None,
         progress_callback=None,
     ) -> dict:
-        """Backward-compatible async wrapper. Prefer run_sync() in an executor/model lane."""
+        """Backward-compatible async wrapper.
+
+        Prefer run_sync() inside run_model_lane for callers doing model/GPU work,
+        so heavy diarization does not block the event loop and model access stays
+        serialized. This wrapper is only for backward-compatible async callers.
+        """
         if progress_callback is None:
             return self.run_sync(
                 audio_path, num_speakers, diarization_threshold,

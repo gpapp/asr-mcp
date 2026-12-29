@@ -111,23 +111,23 @@ async def mcp_call(
         arguments = body.get("arguments") or body.get("args") or arguments
     if not tool_name:
         return {"error": "tool_name is required"}
-    from asr_mcp.core.model_state import state
-
-    if tool_name in {"diarize_audio", "identify_speaker", "register_voiceprint"}:
-        state.ensure_diarize_ready()
-    elif tool_name == "transcribe_audio":
-        state.ensure_backend_ready()
+    from asr_mcp.core.model_state import state, run_model_lane
 
     if tool_name == "diarize_audio":
         from asr_mcp.api.asr_router import _load_known_speakers
         from asr_mcp.diarization.pipeline import Diarizer
-        diarizer = Diarizer(state, settings)
-        result = await diarizer.run(
-            audio_path=arguments.get("wav_path"),
-            num_speakers=arguments.get("num_speakers"),
-            diarization_threshold=arguments.get("diarization_threshold"),
-            known_speakers=_load_known_speakers(settings, user),
-        )
+
+        def _do_diarize():
+            state.ensure_diarize_ready()
+            diarizer = Diarizer(state, settings)
+            return diarizer.run_sync(
+                audio_path=arguments.get("wav_path"),
+                num_speakers=arguments.get("num_speakers"),
+                diarization_threshold=arguments.get("diarization_threshold"),
+                known_speakers=_load_known_speakers(settings, user),
+            )
+
+        result = await run_model_lane("diarize", _do_diarize)
         return {"content": [{"type": "text", "text": json.dumps(result, indent=2)}]}
 
     elif tool_name == "transcribe_audio":
@@ -136,10 +136,18 @@ async def mcp_call(
         import numpy as np
 
         wav_path = arguments.get("wav_path")
-        waveform, sr = load_audio(wav_path)
-        audio_np = waveform.numpy().squeeze().astype(np.float32)
-        result = transcribe_audio_sync(audio=audio_np)
+
+        def _do_transcribe():
+            state.ensure_backend_ready()
+            waveform, sr = load_audio(wav_path)
+            audio_np = waveform.numpy().squeeze().astype(np.float32)
+            return transcribe_audio_sync(audio=audio_np)
+
+        result = await run_model_lane("transcribe", _do_transcribe)
         return {"content": [{"type": "text", "text": json.dumps(result, indent=2)}]}
+
+    if tool_name in {"identify_speaker", "register_voiceprint"}:
+        await run_model_lane("diarize", state.ensure_diarize_ready)
 
     elif tool_name == "identify_speaker":
         from asr_mcp.speaker.embedding import extract_embedding
