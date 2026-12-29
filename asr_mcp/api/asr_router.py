@@ -1001,21 +1001,24 @@ async def diarize_endpoint(
     user_id: str = Depends(get_current_user),
     _: str = Depends(verify_api_key),
 ):
-    from asr_mcp.core.model_state import state
+    from asr_mcp.core.model_state import state, run_model_lane
     from asr_mcp.diarization.pipeline import Diarizer
 
-    state.ensure_diarize_ready()
-    if not state.ready_for_diarize:
-        return DiarizeResponse(segments=[], total_time_sec=0, error="Models not loaded. CUDA GPU required.")
-    diarizer = Diarizer(state, settings)
-    known_speakers = req.known_speakers or _load_known_speakers(settings, user_id)
-    result = await diarizer.run(
-        audio_path=req.wav_path,
-        num_speakers=req.num_speakers,
-        diarization_threshold=req.diarization_threshold,
-        vad_threshold=req.vad_threshold,
-        known_speakers=known_speakers,
-    )
+    def _do():
+        state.ensure_diarize_ready()
+        if not state.ready_for_diarize:
+            return {"error": "Models not loaded. CUDA GPU required.", "segments": [], "total_time_sec": 0}
+        diarizer = Diarizer(state, settings)
+        known_speakers = req.known_speakers or _load_known_speakers(settings, user_id)
+        return diarizer.run_sync(
+            audio_path=req.wav_path,
+            num_speakers=req.num_speakers,
+            diarization_threshold=req.diarization_threshold,
+            vad_threshold=req.vad_threshold,
+            known_speakers=known_speakers,
+        )
+
+    result = await run_model_lane("diarize", _do)
 
     if "error" in result:
         return DiarizeResponse(segments=[], total_time_sec=0, error=result["error"])
@@ -1092,8 +1095,10 @@ async def diarize_upload(
         shutil.rmtree(tmp_dir, ignore_errors=True)
         return JSONResponse(status_code=400, content={"detail": f"Audio conversion failed: {e}"})
 
+    from asr_mcp.core.model_state import run_model_lane
+
     if not state.ready_for_diarize:
-        state.ensure_diarize_ready()
+        await run_model_lane("diarize", state.ensure_diarize_ready)
     if not state.ready_for_diarize:
         import shutil
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1109,17 +1114,22 @@ async def diarize_upload(
         try:
             diarizer = Diarizer(state, settings)
             known_speakers = _load_known_speakers(settings, user_id)
+            loop = asyncio.get_running_loop()
 
-            async def progress_cb(evt):
+            def progress_cb(evt):
                 evt.setdefault("phase", "diarization")
-                await _sse_put(queue, evt)
+                loop.call_soon_threadsafe(queue.put_nowait, evt)
+                loop.call_soon_threadsafe(job_state.publish, evt)
 
-            result = await diarizer.run(
-                audio_path=str(wav_path),
-                num_speakers=num_speakers,
-                known_speakers=known_speakers or None,
-                progress_callback=progress_cb,
-            )
+            def _do():
+                return diarizer.run_sync(
+                    audio_path=str(wav_path),
+                    num_speakers=num_speakers,
+                    known_speakers=known_speakers or None,
+                    progress_callback=progress_cb,
+                )
+
+            result = await run_model_lane("diarize", _do)
 
             segments = result.get("segments", [])
             # Popped before the whole dict is streamed: raw_vad_sections is
@@ -1189,19 +1199,25 @@ async def transcribe_endpoint(
     from asr_mcp.voiceprint.utils import load_audio
     import numpy as np
 
-    state.ensure_diarize_ready()
-    if not state.ready_for_diarize:
+    from asr_mcp.core.model_state import run_model_lane
+
+    def _diarize():
+        state.ensure_diarize_ready()
+        if not state.ready_for_diarize:
+            return None
+        diarizer = Diarizer(state, settings)
+        known_speakers = req.known_speakers or _load_known_speakers(settings, user_id)
+        return diarizer.run_sync(
+            audio_path=req.wav_path, num_speakers=req.num_speakers,
+            known_speakers=known_speakers,
+        )
+
+    diarization = await run_model_lane("diarize", _diarize)
+    if diarization is None:
         return TranscribeResponse(
             results=[TranscribeResult(error="Models not loaded. CUDA GPU required.")],
             total_time_sec=0,
         )
-
-    diarizer = Diarizer(state, settings)
-    known_speakers = req.known_speakers or _load_known_speakers(settings, user_id)
-    diarization = await diarizer.run(
-        audio_path=req.wav_path, num_speakers=req.num_speakers,
-        known_speakers=known_speakers,
-    )
 
     waveform, sr = load_audio(req.wav_path)
     audio_np = waveform.numpy().squeeze().astype(np.float32)
@@ -1211,17 +1227,22 @@ async def transcribe_endpoint(
     segments = diarization.get("segments", [])
     raw_vad_sections = diarization.pop("raw_vad_sections", None)
     if not segments:
-        _switch_to_backend_phase()
-        result = transcribe_audio_sync(audio=audio_np, language=language)
+        def _transcribe_no_diar():
+            _switch_to_backend_phase()
+            return transcribe_audio_sync(audio=audio_np, language=language)
+        result = await run_model_lane("transcribe", _transcribe_no_diar)
         return TranscribeResponse(
             results=[TranscribeResult(**result)],
             total_time_sec=result.get("inference_time_sec", 0),
         )
 
-    results = _transcribe_diarized(audio_np, segments, sr,
-                                   known_speakers=known_speakers,
-                                   language=language,
-                                   raw_vad_sections=raw_vad_sections)
+    def _do_transcribe():
+        return _transcribe_diarized(audio_np, segments, sr,
+                                    known_speakers=req.known_speakers or _load_known_speakers(settings, user_id),
+                                    language=language,
+                                    raw_vad_sections=raw_vad_sections)
+
+    results = await run_model_lane("transcribe", _do_transcribe)
 
     total_time = sum(r.inference_time_sec for r in results)
     return TranscribeResponse(results=results, total_time_sec=total_time)
@@ -1266,8 +1287,10 @@ async def transcribe_upload(
     from asr_mcp.voiceprint.utils import load_audio
     import numpy as np
 
+    from asr_mcp.core.model_state import run_model_lane
+
     if not state.ready_for_diarize:
-        state.ensure_diarize_ready()
+        await run_model_lane("diarize", state.ensure_diarize_ready)
     if not state.ready_for_diarize:
         import shutil
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1285,19 +1308,25 @@ async def transcribe_upload(
         try:
             diarizer = Diarizer(state, settings)
             known_speakers = _load_known_speakers(settings, user_id)
+            loop = asyncio.get_running_loop()
 
-            async def progress_cb(evt):
+            def progress_cb(evt):
                 if job.cancel_requested:
                     raise JobCancelled()
                 evt.setdefault("phase", "diarization")
-                await _sse_put(queue, evt)
+                loop.call_soon_threadsafe(queue.put_nowait, evt)
+                loop.call_soon_threadsafe(job_state.publish, evt)
 
             await _sse_put(queue, {"stage": "Running diarization", "progress": 0.0, "phase": "diarization"})
-            diarization = await diarizer.run(
-                audio_path=str(wav_path), num_speakers=num_speakers,
-                known_speakers=known_speakers or None,
-                progress_callback=progress_cb,
-            )
+
+            def _do_diarize():
+                return diarizer.run_sync(
+                    audio_path=str(wav_path), num_speakers=num_speakers,
+                    known_speakers=known_speakers or None,
+                    progress_callback=progress_cb,
+                )
+
+            diarization = await run_model_lane("diarize", _do_diarize)
 
             waveform, sr = load_audio(str(wav_path))
             audio_np = waveform.numpy().squeeze().astype(np.float32)
@@ -1439,15 +1468,18 @@ async def transcribe_upload(
                 "learning": learning_summary,
             })
 
-            state.unload_embedding()
-            state.ensure_backend_ready()
+            def _switch_to_asr_backend():
+                state.unload_embedding()
+                state.ensure_backend_ready()
+
+            await run_model_lane("transcribe", _switch_to_asr_backend)
             if job.cancel_requested:
                 raise JobCancelled()
 
             # The ASR backend is loaded LAZILY, so this gap is not always a load:
             # when the model is already resident the two calls above return at
             # once and the transcript appears immediately. When it is not, they
-            # download nothing but do build a multi-gigabyte CUDA session, and
+            # do download nothing but do build a multi-gigabyte CUDA session, and
             # the user watches a finished diarization bar do nothing for as long
             # as that takes. Announce the handoff BEFORE it, so the stage names
             # the wait instead of leaving the previous stage on screen looking
@@ -1461,7 +1493,7 @@ async def transcribe_upload(
 
             if not segments:
                 await _sse_put(queue, {"stage": "Transcribing audio", "progress": 0.0, "phase": "transcription"})
-                result = transcribe_audio_sync(audio=audio_np, language=language)
+                result = await run_model_lane("transcribe", lambda: transcribe_audio_sync(audio=audio_np, language=language))
                 # No diarization at all -> no speaker evidence. Report the text
                 # with an explicit uncertain identity instead of leaving a
                 # stale/absent speaker that reads as "clean".
@@ -1497,7 +1529,7 @@ async def transcribe_upload(
                         )
                 return payload
 
-            state.touch()
+            await run_model_lane("transcribe", state.touch)
             await _sse_put(queue, {
                 "stage": "Transcribing audio",
                 "progress": 0.0,
@@ -1545,8 +1577,9 @@ async def transcribe_upload(
                     loop.call_soon_threadsafe(_emit_window, evt)
                 return cb
 
-            results = await loop.run_in_executor(
-                None, _transcribe_file, audio_np, attr_turns, 16000, _make_window_cb(),
+            results = await run_model_lane(
+                "transcribe",
+                _transcribe_file, audio_np, attr_turns, 16000, _make_window_cb(),
                 language,
             )
             if job.cancel_requested:
@@ -1785,29 +1818,36 @@ async def _attribute_items_against_audio(
             metadata=metadata,
         )
 
-    state.ensure_diarize_ready()
-    if not state.ready_for_diarize:
-        return AttributionResponse(
-            results=[], total_time_sec=0.0,
-            error="Models not loaded. CUDA GPU required.",
-            metadata=metadata,
-        )
+    from asr_mcp.core.model_state import run_model_lane
 
-    diarizer = Diarizer(state, settings)
     known_speakers = known_speakers or _load_known_speakers(settings, user)
-    try:
-        diarization = await diarizer.run(
+
+    def _diarize():
+        state.ensure_diarize_ready()
+        if not state.ready_for_diarize:
+            return {"__error__": "Models not loaded. CUDA GPU required."}
+        diarizer = Diarizer(state, settings)
+        return diarizer.run_sync(
             audio_path=audio_path,
             num_speakers=num_speakers,
             diarization_threshold=diarization_threshold,
             vad_threshold=vad_threshold,
             known_speakers=known_speakers or None,
         )
+
+    try:
+        diarization = await run_model_lane("diarize", _diarize)
     except Exception as e:
         logger.exception("Diarization failed during re-attribution")
         return AttributionResponse(
             results=[], total_time_sec=round(time.monotonic() - t0, 2),
             error=f"Diarization failed: {e}",
+            metadata=metadata,
+        )
+    if isinstance(diarization, dict) and diarization.get("__error__"):
+        return AttributionResponse(
+            results=[], total_time_sec=0.0,
+            error=diarization["__error__"],
             metadata=metadata,
         )
 

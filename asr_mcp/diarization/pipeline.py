@@ -44,7 +44,7 @@ class Diarizer:
             self._cfg = get_config()
         return self._cfg
 
-    async def run(
+    def run_sync(
         self,
         audio_path: str,
         num_speakers: Optional[int] = None,
@@ -72,7 +72,7 @@ class Diarizer:
         audio_duration = waveform.shape[-1] / sample_rate
 
         if progress_callback:
-            await progress_callback({"stage": "Detecting speech regions", "progress": 0.1})
+            progress_callback({"stage": "Detecting speech regions", "progress": 0.1})
 
         # Step 1: VAD — preserve raw uncollapsed sections for later boundary refinement
         self._raw_vad_sections = self._run_vad(
@@ -85,7 +85,7 @@ class Diarizer:
         speech_ts = merge_vad_sections(self._raw_vad_sections, max_gap_sec=0.5)
 
         if progress_callback:
-            await progress_callback({"stage": "Splitting audio at silence boundaries", "progress": 0.15})
+            progress_callback({"stage": "Splitting audio at silence boundaries", "progress": 0.15})
 
         # Step 2: Energy-dip splitting (split at genuine pauses >1s)
         # ``abs_floor_ratio`` stays at its default 0.0, i.e. the historical
@@ -101,7 +101,7 @@ class Diarizer:
         )
 
         if progress_callback:
-            await progress_callback({"stage": "Extracting features", "progress": 0.2})
+            progress_callback({"stage": "Extracting features", "progress": 0.2})
 
         # Step 3: Extract sliding-window fbank features across all speech segments
         all_fbanks, all_segments_meta, embeddable_indices = self._extract_features(
@@ -112,13 +112,13 @@ class Diarizer:
             return {"segments": [], "total_time_sec": round(time.time() - start_time, 2)}
 
         if progress_callback:
-            await progress_callback({"stage": "Extracting embeddings", "progress": 0.4})
+            progress_callback({"stage": "Extracting embeddings", "progress": 0.4})
 
         # Step 4: Batched embedding extraction with cache & CMN
         raw_embeddings = self._extract_embeddings(all_fbanks)
 
         if progress_callback:
-            await progress_callback({"stage": "Clustering speakers", "progress": 0.6})
+            progress_callback({"stage": "Clustering speakers", "progress": 0.6})
 
         # Clustering is the longest single call in the diarizer on a file with
         # many speakers -- agglomerative linkage over every window's embedding --
@@ -128,7 +128,7 @@ class Diarizer:
         # instead of what happened a minute ago. Every fraction stays inside the
         # 0.6-1.0 band the coarse stages already occupy, so nothing renumbers.
         if progress_callback:
-            await progress_callback(
+            progress_callback(
                 {"stage": "Grouping similar voices", "progress": 0.62})
 
         # Step 5: Clustering
@@ -137,7 +137,7 @@ class Diarizer:
         )
 
         if progress_callback:
-            await progress_callback(
+            progress_callback(
                 {"stage": "Detecting overlapping speech", "progress": 0.68})
 
         # Step 5b: Assign cluster labels to all segments (including short ones)
@@ -158,7 +158,7 @@ class Diarizer:
             )
 
         if progress_callback:
-            await progress_callback({"stage": "Building speaker segments", "progress": 0.7})
+            progress_callback({"stage": "Building speaker segments", "progress": 0.7})
 
         # Step 6: Map labels -> "Speaker N" and build contiguous segments
         merged_segments, speaker_map = self._map_to_speakers(all_segments_meta, cfg)
@@ -170,7 +170,7 @@ class Diarizer:
         non_ov = absorb_islands(non_ov)
 
         if progress_callback:
-            await progress_callback(
+            progress_callback(
                 {"stage": "Trimming turn boundaries", "progress": 0.74})
 
         non_ov = self._refine_boundaries(
@@ -179,7 +179,7 @@ class Diarizer:
         )
 
         if progress_callback:
-            await progress_callback({"stage": "Profiling speakers", "progress": 0.8})
+            progress_callback({"stage": "Profiling speakers", "progress": 0.8})
 
         # Step 8: Speaker profiling
         profiles = profile_speakers(waveform, non_ov, sample_rate)
@@ -188,7 +188,7 @@ class Diarizer:
         non_ov, profiles, pitch_remap = relabel_by_pitch(non_ov, profiles)
 
         if progress_callback:
-            await progress_callback(
+            progress_callback(
                 {"stage": "Matching known speakers", "progress": 0.84})
 
         # Inject cluster centroid embeddings into every speaker's profile
@@ -228,7 +228,7 @@ class Diarizer:
         non_ov = eliminate_ghost_speakers(non_ov, profiles=profiles, ghost_threshold_sec=10.0)
 
         if progress_callback:
-            await progress_callback(
+            progress_callback(
                 {"stage": "Consolidating unknown speakers", "progress": 0.9})
 
         # Step 11: Absorb minority speakers (safeguards matched known voiceprints)
@@ -255,10 +255,10 @@ class Diarizer:
         # Step 13: Exact turn boundary refinement using raw VAD sections
         if self._raw_vad_sections:
             if progress_callback:
-                await progress_callback(
+                progress_callback(
                     {"stage": "Refining turn boundaries", "progress": 0.95})
             try:
-                non_ov = await self._refine_turn_boundaries_exact(
+                non_ov = self._refine_turn_boundaries_exact(
                     non_ov, waveform_np, sample_rate, profiles, known_speakers or {}
                 )
             except Exception as e:
@@ -277,7 +277,7 @@ class Diarizer:
         merged_segments = resolved
 
         if progress_callback:
-            await progress_callback({"stage": "diarization_finished", "progress": 1.0})
+            progress_callback({"stage": "diarization_finished", "progress": 1.0})
 
         total_time = time.time() - start_time
 
@@ -299,6 +299,44 @@ class Diarizer:
             # sections, not transcript content.
             "raw_vad_sections": self._raw_vad_sections,
         }
+
+    async def run(
+        self,
+        audio_path: str,
+        num_speakers: Optional[int] = None,
+        diarization_threshold: Optional[float] = None,
+        vad_threshold: Optional[float] = None,
+        known_speakers: Optional[dict] = None,
+        progress_callback=None,
+    ) -> dict:
+        """Backward-compatible async wrapper. Prefer run_sync() in an executor/model lane."""
+        if progress_callback is None:
+            return self.run_sync(
+                audio_path, num_speakers, diarization_threshold,
+                vad_threshold, known_speakers, None,
+            )
+        if not asyncio.iscoroutinefunction(progress_callback):
+            return self.run_sync(
+                audio_path, num_speakers, diarization_threshold,
+                vad_threshold, known_speakers, progress_callback,
+            )
+
+        loop = asyncio.get_running_loop()
+
+        def _bridge(evt):
+            future = asyncio.run_coroutine_threadsafe(progress_callback(evt), loop)
+            future.result()
+
+        return await asyncio.to_thread(
+            self.run_sync,
+            audio_path,
+            num_speakers,
+            diarization_threshold,
+            vad_threshold,
+            known_speakers,
+            _bridge,
+        )
+
 
     def _load_audio(self, audio_path: str) -> tuple:
         try:
@@ -630,7 +668,7 @@ class Diarizer:
             logger.warning("Failed to embed speaker ref for %s: %s", speaker_name, exc)
             return None
 
-    async def _refine_turn_boundaries_exact(
+    def _refine_turn_boundaries_exact(
         self,
         segments: list,
         waveform_np: np.ndarray,
