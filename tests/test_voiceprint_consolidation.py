@@ -667,7 +667,7 @@ def test_the_router_registers_a_job_so_the_models_stay_loaded():
     assert "ensure_finished(job)" in body
     # Lesson 25: 'done' finishes the job, so progress events must not use it.
     assert '{"stage": "done"' in body
-    assert "run_in_executor" in body
+    assert "run_in_executor" in body or "run_model_lane" in body
 
 
 def test_the_bulk_delete_does_not_go_through_delete_snippet():

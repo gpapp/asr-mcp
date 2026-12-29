@@ -20,22 +20,26 @@ from asr_mcp.api.schemas import (
 from asr_mcp.api.security import get_current_user, validate_upload_filename
 from asr_mcp.config.settings import Settings, get_settings
 from asr_mcp.core import job_state
+from asr_mcp.core.model_state import run_model_lane, run_in_executor
 
 logger = logging.getLogger("asr_mcp.api.voiceprint_router")
 router = APIRouter(prefix="/voiceprint", tags=["Voiceprint"])
 
 
-def _get_service(settings: Settings, ensure_gpu: bool = False):
+def _get_service(settings: Settings):
     from asr_mcp.db.manager import DatabaseManager
     from asr_mcp.voiceprint.service import VoiceprintService
-    from asr_mcp.core.model_state import state
 
-    if ensure_gpu:
-        state.ensure_diarize_ready()
-    db = DatabaseManager(settings.db_path)
-    service = VoiceprintService(settings.data_dir, db)
+    service = VoiceprintService(settings.data_dir, DatabaseManager(settings.db_path))
     service.set_voices_dir(settings.voices_dir)
     return service
+
+
+def _get_gpu_service(settings: Settings):
+    from asr_mcp.core.model_state import state
+
+    state.ensure_diarize_ready()
+    return _get_service(settings)
 
 
 @router.get("/speakers", response_model=VoiceprintSpeakerListResponse)
@@ -43,10 +47,13 @@ async def list_speakers(
     user_id: str = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ):
-    service = _get_service(settings)
-    speakers = service.list_speakers(user_id=user_id)
-    items = [VoiceprintSpeakerInfo(**s) for s in speakers]
-    return VoiceprintSpeakerListResponse(speakers=items, count=len(items))
+    def _do():
+        service = _get_service(settings)
+        speakers = service.list_speakers(user_id=user_id)
+        items = [VoiceprintSpeakerInfo(**s) for s in speakers]
+        return VoiceprintSpeakerListResponse(speakers=items, count=len(items))
+
+    return await run_in_executor(_do)
 
 
 @router.get("/pending", response_model=VoiceprintSpeakerListResponse)
@@ -59,10 +66,13 @@ async def list_pending_profiles(
     These profiles collect snippets and are excluded from matching. Renaming one
     (POST /pending/{name}/confirm) is what makes it matchable.
     """
-    service = _get_service(settings)
-    profiles = service.pending_profiles(user_id=user_id)
-    items = [VoiceprintSpeakerInfo(**p) for p in profiles]
-    return VoiceprintSpeakerListResponse(speakers=items, count=len(items))
+    def _do():
+        service = _get_service(settings)
+        profiles = service.pending_profiles(user_id=user_id)
+        items = [VoiceprintSpeakerInfo(**p) for p in profiles]
+        return VoiceprintSpeakerListResponse(speakers=items, count=len(items))
+
+    return await run_in_executor(_do)
 
 
 @router.post("/pending/{speaker_name}/confirm",
@@ -78,12 +88,15 @@ async def confirm_pending_profile(
     The only route that promotes a pending profile. Refuses a name that is
     already taken so confirming cannot overwrite an existing profile.
     """
-    service = _get_service(settings, ensure_gpu=True)
-    result = service.confirm_pending(speaker_name, req.new_name, user_id=user_id)
-    if not result.get("ok"):
-        return PendingProfileConfirmResponse(**result)
-    return PendingProfileConfirmResponse(ok=True, name=result["name"],
-                                         renamed_from=result["renamed_from"])
+    def _do():
+        service = _get_gpu_service(settings)
+        result = service.confirm_pending(speaker_name, req.new_name, user_id=user_id)
+        if not result.get("ok"):
+            return PendingProfileConfirmResponse(**result)
+        return PendingProfileConfirmResponse(ok=True, name=result["name"],
+                                             renamed_from=result["renamed_from"])
+
+    return await run_model_lane("voiceprint_confirm_pending", _do)
 
 
 @router.get("/pending/{speaker_name}/candidates",
@@ -101,13 +114,16 @@ async def pending_profile_candidates(
     rename that would create a second profile for one person. Purely advisory
     -- nothing is ever merged without an explicit POST.
     """
-    service = _get_service(settings)
-    return PendingCandidatesResponse(
-        pending=speaker_name,
-        candidates=[PendingCandidate(**c)
-                    for c in service.pending_candidates(speaker_name, user_id=user_id,
-                                                         limit=limit)],
-    )
+    def _do():
+        service = _get_service(settings)
+        return PendingCandidatesResponse(
+            pending=speaker_name,
+            candidates=[PendingCandidate(**c)
+                        for c in service.pending_candidates(speaker_name, user_id=user_id,
+                                                             limit=limit)],
+        )
+
+    return await run_in_executor(_do)
 
 
 @router.post("/pending/{speaker_name}/merge", response_model=PendingMergeResponse)
@@ -123,14 +139,17 @@ async def merge_pending_profile(
     registered. Snippets move, the pending profile ceases to exist, and the
     target profile is rebuilt over the larger corpus.
     """
-    service = _get_service(settings, ensure_gpu=True)
-    result = service.merge_pending_into(speaker_name, req.into, user_id=user_id)
-    if result.get("error"):
-        return PendingMergeResponse(error=result["error"])
-    return PendingMergeResponse(ok=True, status=result.get("status"),
-                                name=result.get("into"),
-                                renamed_from=result.get("from"),
-                                snippets_moved=result.get("snippets_moved", 0))
+    def _do():
+        service = _get_gpu_service(settings)
+        result = service.merge_pending_into(speaker_name, req.into, user_id=user_id)
+        if result.get("error"):
+            return PendingMergeResponse(error=result["error"])
+        return PendingMergeResponse(ok=True, status=result.get("status"),
+                                    name=result.get("into"),
+                                    renamed_from=result.get("from"),
+                                    snippets_moved=result.get("snippets_moved", 0))
+
+    return await run_model_lane("voiceprint_merge_pending", _do)
 
 
 @router.get("/speakers/{speaker_name}/snippets", response_model=VoiceprintSnippetListResponse)
@@ -139,10 +158,13 @@ async def list_snippets(
     user_id: str = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ):
-    service = _get_service(settings)
-    snippets = service.list_snippets(speaker_name, user_id=user_id)
-    items = [SpeakerSnippetInfo(**s) for s in snippets]
-    return VoiceprintSnippetListResponse(speaker_name=speaker_name, snippets=items, count=len(items))
+    def _do():
+        service = _get_service(settings)
+        snippets = service.list_snippets(speaker_name, user_id=user_id)
+        items = [SpeakerSnippetInfo(**s) for s in snippets]
+        return VoiceprintSnippetListResponse(speaker_name=speaker_name, snippets=items, count=len(items))
+
+    return await run_in_executor(_do)
 
 
 @router.post("/speakers/{speaker_name}/rename")
@@ -152,8 +174,11 @@ async def rename_speaker(
     user_id: str = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ):
-    service = _get_service(settings, ensure_gpu=True)
-    return service.rename_speaker(speaker_name, req.new_name, user_id=user_id)
+    def _do():
+        service = _get_service(settings)
+        return service.rename_speaker(speaker_name, req.new_name, user_id=user_id)
+
+    return await run_in_executor(_do)
 
 
 @router.post("/speakers/merge")
@@ -162,8 +187,11 @@ async def merge_speakers(
     user_id: str = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ):
-    service = _get_service(settings, ensure_gpu=True)
-    return service.merge_speakers(req.primary, req.secondary, user_id=user_id)
+    def _do():
+        service = _get_gpu_service(settings)
+        return service.merge_speakers(req.primary, req.secondary, user_id=user_id)
+
+    return await run_model_lane("voiceprint_merge_speakers", _do)
 
 
 @router.post("/speakers/{speaker_name}/upload")
@@ -192,45 +220,48 @@ async def upload_snippet(
     tmp_path = tmp_dir / file.filename
     tmp_path.write_bytes(content)
 
-    try:
-        from asr_mcp.voiceprint.utils import load_audio
-        waveform, sr = load_audio(str(tmp_path))
-        audio_data = waveform.numpy().squeeze()
-
-        if start_sec is not None or end_sec is not None:
-            total_sec = len(audio_data) / sr
-            s = max(0.0, float(start_sec or 0.0))
-            e = min(total_sec, float(end_sec) if end_sec is not None else total_sec)
-            if e <= s:
-                return {"error": f"Invalid segment: end ({e:.1f}s) must be after start ({s:.1f}s)"}
-            audio_data = audio_data[int(s * sr):int(e * sr)]
-
-        service = _get_service(settings, ensure_gpu=True)
-        result = service.add_snippet(
-            speaker_name=speaker_name,
-            audio_data=audio_data,
-            user_id=user_id,
-            sample_rate=sr,
-            source_audio=file.filename,
-            start_sec=start_sec,
-            end_sec=end_sec,
-            replace_source=replace_source,
-        )
-        if result.get("replaced_snippets"):
-            # Say it out loud: the response is the only place the caller learns
-            # that audio it asked to keep is gone.
-            logger.info(
-                "%s/%s: replaced %d earlier snippet(s) from %s",
-                user_id, speaker_name, result["replaced_snippets"], file.filename)
-        return result
-    except Exception as e:
-        return {"error": str(e)}
-    finally:
+    def _do():
         try:
-            tmp_path.unlink()
-            tmp_dir.rmdir()
-        except Exception:
-            pass
+            from asr_mcp.voiceprint.utils import load_audio
+            waveform, sr = load_audio(str(tmp_path))
+            audio_data = waveform.numpy().squeeze()
+
+            if start_sec is not None or end_sec is not None:
+                total_sec = len(audio_data) / sr
+                s = max(0.0, float(start_sec or 0.0))
+                e = min(total_sec, float(end_sec) if end_sec is not None else total_sec)
+                if e <= s:
+                    return {"error": f"Invalid segment: end ({e:.1f}s) must be after start ({s:.1f}s)"}
+                audio_data = audio_data[int(s * sr):int(e * sr)]
+
+            service = _get_gpu_service(settings)
+            result = service.add_snippet(
+                speaker_name=speaker_name,
+                audio_data=audio_data,
+                user_id=user_id,
+                sample_rate=sr,
+                source_audio=file.filename,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                replace_source=replace_source,
+            )
+            if result.get("replaced_snippets"):
+                # Say it out loud: the response is the only place the caller learns
+                # that audio it asked to keep is gone.
+                logger.info(
+                    "%s/%s: replaced %d earlier snippet(s) from %s",
+                    user_id, speaker_name, result["replaced_snippets"], file.filename)
+            return result
+        except Exception as e:
+            return {"error": str(e)}
+        finally:
+            try:
+                tmp_path.unlink()
+                tmp_dir.rmdir()
+            except Exception:
+                pass
+
+    return await run_model_lane("voiceprint_upload_snippet", _do)
 
 
 @router.post("/speakers/{speaker_name}/refine")
@@ -239,8 +270,11 @@ async def refine_speaker(
     user_id: str = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ):
-    service = _get_service(settings, ensure_gpu=True)
-    return service.refine_speaker(speaker_name, user_id=user_id)
+    def _do():
+        service = _get_gpu_service(settings)
+        return service.refine_speaker(speaker_name, user_id=user_id)
+
+    return await run_model_lane("voiceprint_refine_speaker", _do)
 
 
 @router.get("/integrity")
@@ -254,7 +288,10 @@ async def voiceprint_integrity(
     user and returns them as JSON, so the Voiceprints tab can show them without
     anyone reading a container log.
     """
-    return _get_service(settings).integrity_report(user_id=user_id)
+    def _do():
+        return _get_service(settings).integrity_report(user_id=user_id)
+
+    return await run_in_executor(_do)
 
 
 @router.post("/integrity/cleanup")
@@ -289,15 +326,18 @@ async def voiceprint_integrity_cleanup(
     session is loaded. Without this a "refined" line in the response could be a
     lie. Only VAD + embedding load here; the ASR backend stays unloaded.
     """
-    service = _get_service(settings, ensure_gpu=True)
-    return service.cleanup_integrity(
-        user_id=user_id,
-        duplicates=req.duplicates,
-        dead_snippets=req.dead_snippets,
-        stale_totals=req.stale_totals,
-        trim_snippets=req.trim_snippets,
-        dry_run=req.dry_run,
-    )
+    def _do():
+        service = _get_gpu_service(settings)
+        return service.cleanup_integrity(
+            user_id=user_id,
+            duplicates=req.duplicates,
+            dead_snippets=req.dead_snippets,
+            stale_totals=req.stale_totals,
+            trim_snippets=req.trim_snippets,
+            dry_run=req.dry_run,
+        )
+
+    return await run_model_lane("voiceprint_cleanup", _do)
 
 
 @router.delete("/snippets/{snippet_id}")
@@ -306,8 +346,11 @@ async def delete_snippet(
     user_id: str = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ):
-    service = _get_service(settings)
-    return service.delete_snippet(snippet_id, user_id=user_id)
+    def _do():
+        service = _get_service(settings)
+        return service.delete_snippet(snippet_id, user_id=user_id)
+
+    return await run_in_executor(_do)
 
 
 @router.get("/snippets/{snippet_id}/audio")
@@ -316,17 +359,23 @@ async def get_snippet_audio(
     user_id: str = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ):
-    service = _get_service(settings)
-    sn = service._snippets.get(snippet_id, user_id=user_id)
-    if not sn:
+    def _do():
+        service = _get_service(settings)
+        sn = service._snippets.get(snippet_id, user_id=user_id)
+        if not sn:
+            return None, None, None
+        file_path = Path(sn["file_path"])
+        if not file_path.exists():
+            return None, None, "missing"
+        media_type = "audio/flac" if file_path.suffix == ".flac" else "audio/wav"
+        return str(file_path), media_type, None
+
+    file_path, media_type, err = await run_in_executor(_do)
+    if file_path is None:
         from fastapi import HTTPException
-        raise HTTPException(status_code=404, detail="Snippet not found")
-    file_path = Path(sn["file_path"])
-    if not file_path.exists():
-        from fastapi import HTTPException
-        raise HTTPException(status_code=404, detail="Audio file not found")
-    media_type = "audio/flac" if file_path.suffix == ".flac" else "audio/wav"
-    return FileResponse(str(file_path), media_type=media_type)
+        detail = "Audio file not found" if err == "missing" else "Snippet not found"
+        raise HTTPException(status_code=404, detail=detail)
+    return FileResponse(file_path, media_type=media_type)
 
 
 @router.delete("/speakers/{speaker_name}")
@@ -335,8 +384,11 @@ async def delete_speaker(
     user_id: str = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ):
-    service = _get_service(settings)
-    return service.delete_speaker_bulk(speaker_name, user_id=user_id)
+    def _do():
+        service = _get_service(settings)
+        return service.delete_speaker_bulk(speaker_name, user_id=user_id)
+
+    return await run_in_executor(_do)
 
 
 @router.post("/rescan", response_model=RescanResponse)
@@ -344,8 +396,11 @@ async def rescan_voices(
     user_id: str = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ):
-    service = _get_service(settings, ensure_gpu=True)
-    return service.rescan_voices_dir(user_id=user_id)
+    def _do():
+        service = _get_gpu_service(settings)
+        return service.rescan_voices_dir(user_id=user_id)
+
+    return await run_model_lane("voiceprint_rescan", _do)
 
 
 def _safe_json(obj):
@@ -376,16 +431,19 @@ async def list_flagged_snippets(
     deletion -- the audio is still there and still part of nothing but the
     report until POST /flagged/remove is called with dry_run=false.
     """
-    rows = _get_service(settings).list_flagged_snippets(
-        user_id=user_id, speaker_name=speaker_name)
-    items = [FlaggedSnippetInfo(
-        id=r["id"], speaker_name=r["speaker_name"], file_path=r["file_path"],
-        duration_sec=r.get("duration_sec") or 0.0,
-        source_audio=r.get("source_audio"), start_sec=r.get("start_sec"),
-        end_sec=r.get("end_sec"), review_score=r.get("review_score"),
-        review_reason=r.get("review_reason"),
-    ) for r in rows]
-    return FlaggedSnippetListResponse(snippets=items, count=len(items))
+    def _do():
+        rows = _get_service(settings).list_flagged_snippets(
+            user_id=user_id, speaker_name=speaker_name)
+        items = [FlaggedSnippetInfo(
+            id=r["id"], speaker_name=r["speaker_name"], file_path=r["file_path"],
+            duration_sec=r.get("duration_sec") or 0.0,
+            source_audio=r.get("source_audio"), start_sec=r.get("start_sec"),
+            end_sec=r.get("end_sec"), review_score=r.get("review_score"),
+            review_reason=r.get("review_reason"),
+        ) for r in rows]
+        return FlaggedSnippetListResponse(snippets=items, count=len(items))
+
+    return await run_in_executor(_do)
 
 
 @router.post("/flagged/{snippet_id}/keep")
@@ -399,7 +457,10 @@ async def keep_flagged_snippet(
     The snippet is not deleted and the profile is not touched; re-run
     consolidation to fold it back into the fitted profile.
     """
-    return _get_service(settings).keep_flagged_snippet(snippet_id, user_id=user_id)
+    def _do():
+        return _get_service(settings).keep_flagged_snippet(snippet_id, user_id=user_id)
+
+    return await run_in_executor(_do)
 
 
 @router.post("/flagged/remove")
@@ -414,8 +475,11 @@ async def remove_flagged_snippets(
     ``{"dry_run": false, "speaker_name": "..."}`` to act -- optionally for one
     speaker only.
     """
-    return _get_service(settings, ensure_gpu=True).remove_flagged_snippets(
-        user_id=user_id, speaker_name=req.speaker_name, dry_run=req.dry_run)
+    def _do():
+        return _get_gpu_service(settings).remove_flagged_snippets(
+            user_id=user_id, speaker_name=req.speaker_name, dry_run=req.dry_run)
+
+    return await run_model_lane("voiceprint_remove_flagged", _do)
 
 
 @router.post("/consolidate/stream")
@@ -438,9 +502,8 @@ async def consolidate_stream(
         content = {"detail": "You already have a job running", "job": busy.meta()}
         return JSONResponse(status_code=409, content=content)
 
-    service = _get_service(settings, ensure_gpu=True)
-    scope = speaker_name or "all speakers"
     queue: asyncio.Queue = asyncio.Queue()
+    scope = speaker_name or "all speakers"
     job = job_state.start_job(mode="consolidate", filename=scope, user_id=user_id)
     loop = asyncio.get_running_loop()
 
@@ -452,17 +515,17 @@ async def consolidate_stream(
 
     async def run_consolidate():
         try:
-            if speaker_name:
-                result = service.consolidate_speaker(
-                    speaker_name, user_id=user_id, progress_callback=_threadsafe_progress)
-                result = {"speakers": 1, "flagged_count": result.get("flagged_count", 0),
-                          "results": [result]}
-            else:
-                result = await loop.run_in_executor(
-                    None,
-                    lambda: service.consolidate_library(
-                        user_id=user_id, progress_callback=_threadsafe_progress),
-                )
+            def _work():
+                service = _get_gpu_service(settings)
+                if speaker_name:
+                    result = service.consolidate_speaker(
+                        speaker_name, user_id=user_id, progress_callback=_threadsafe_progress)
+                    return {"speakers": 1, "flagged_count": result.get("flagged_count", 0),
+                            "results": [result]}
+                return service.consolidate_library(
+                    user_id=user_id, progress_callback=_threadsafe_progress)
+
+            result = await run_model_lane("voiceprint_consolidate", _work)
             await _sse_put(queue, {"stage": "done", "progress": 1.0, "result": result})
         except Exception as e:
             logger.error("Consolidation failed: %s", e)
@@ -502,8 +565,6 @@ async def rescan_voices_stream(
         content = {"detail": "You already have a job running", "job": busy.meta()}
         return JSONResponse(status_code=409, content=content)
 
-    service = _get_service(settings, ensure_gpu=True)
-
     queue: asyncio.Queue = asyncio.Queue()
     job = job_state.start_job(mode="rescan", filename="voiceprint_directory", user_id=user_id)
     loop = asyncio.get_running_loop()
@@ -516,10 +577,11 @@ async def rescan_voices_stream(
 
     async def run_rescan():
         try:
-            result = await loop.run_in_executor(
-                None,
-                lambda: service.rescan_voices_dir(user_id=user_id, progress_callback=_threadsafe_progress),
-            )
+            def _work():
+                service = _get_gpu_service(settings)
+                return service.rescan_voices_dir(user_id=user_id, progress_callback=_threadsafe_progress)
+
+            result = await run_model_lane("voiceprint_rescan", _work)
             await _sse_put(queue, {"stage": "done", "progress": 1.0, "result": result})
         except Exception as e:
             logger.error("Rescan failed: %s", e)

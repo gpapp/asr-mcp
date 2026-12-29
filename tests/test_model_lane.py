@@ -35,3 +35,8 @@ def test_diarizer_run_sync_is_not_async():
     import inspect
     from asr_mcp.diarization.pipeline import Diarizer
     assert not inspect.iscoroutinefunction(Diarizer.run_sync)
+
+
+def test_voiceprint_router_imports_lane_helpers():
+    src = open("asr_mcp/api/voiceprint_router.py").read()
+    assert "run_model_lane" in src or "model_lane" in src
