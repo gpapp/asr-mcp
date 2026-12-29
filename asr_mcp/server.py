@@ -111,15 +111,13 @@ async def lifespan(app: FastAPI):
                 return
             if not vp_rebuild.pending_entries(rebuild_queue):
                 return
-            loop = asyncio.get_running_loop()
             try:
-                # ms.executor, not the name imported at the top of the lifespan:
-                # the pool is (re)created below, after that import ran.
-                await loop.run_in_executor(
-                    ms.executor, state.ensure_diarize_ready)
-                result = await loop.run_in_executor(
-                    ms.executor, vp_rebuild.run_pending,
-                    app.state.voiceprint_service, rebuild_queue, logger)
+                def _run():
+                    state.ensure_diarize_ready()
+                    return vp_rebuild.run_pending(
+                        app.state.voiceprint_service, rebuild_queue, logger)
+
+                result = await ms.run_model_lane("rebuild", _run)
             except Exception as e:
                 logger.warning("Voiceprint rebuild pass failed: %s", e)
                 return
@@ -352,6 +350,10 @@ async def health():
             "embedding": state.embedding_session is not None,
             "idle_seconds": round(state.idle_seconds(), 1) if state.any_loaded else None,
             "ttl_minutes": settings.model_ttl_minutes,
+        },
+        "model_lane": {
+            "busy": bool(getattr(state, "model_lane_owner", None)),
+            "owner": getattr(state, "model_lane_owner", None),
         },
         "active_job": active_job,
     }
