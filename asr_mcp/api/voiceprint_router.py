@@ -347,10 +347,10 @@ async def delete_snippet(
     settings: Settings = Depends(get_settings),
 ):
     def _do():
-        service = _get_service(settings)
+        service = _get_gpu_service(settings)
         return service.delete_snippet(snippet_id, user_id=user_id)
 
-    return await run_in_executor(_do)
+    return await run_model_lane("voiceprint_delete_snippet", _do)
 
 
 @router.get("/snippets/{snippet_id}/audio")
